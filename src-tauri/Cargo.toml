@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.4.3"
+version = "0.4.4"
 description = "Xiaomi / Redmi Earbuds Windows Desktop Companion"
 authors = ["Hona-Cao"]
 edition = "2021"
@@ -29,6 +29,7 @@ windows = { version = "0.62", features = [
   "Foundation",
   "Foundation_Collections",
   "Devices_Bluetooth",
+  "Devices_Bluetooth_GenericAttributeProfile",
   "Devices_Bluetooth_Rfcomm",
   "Devices_Enumeration",
   "Networking",

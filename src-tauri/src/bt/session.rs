@@ -49,7 +49,10 @@ pub fn run_session(
     let result = run_session_inner(address, &cmd_rx, &event_tx);
     let reason = match result {
         Ok(()) => "closed".to_string(),
-        Err(e) => format!("{e}"),
+        Err(e) => {
+            crate::logger::log("session", format!("Session ended for {address:012X}: {e}"));
+            format!("{e}")
+        }
     };
     let _ = event_tx.send(SessionEvent::Disconnected { reason });
 }

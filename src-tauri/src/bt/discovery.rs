@@ -5,7 +5,7 @@ use windows::core::{Error, GUID, HRESULT, Result};
 
 use windows::Devices::Bluetooth::Rfcomm::RfcommDeviceService;
 use windows::Devices::Bluetooth::{
-    BluetoothCacheMode, BluetoothConnectionStatus, BluetoothDevice,
+    BluetoothCacheMode, BluetoothConnectionStatus, BluetoothDevice, BluetoothLEDevice,
 };
 use windows::Devices::Enumeration::{
     DeviceInformationCustomPairing, DevicePairingKinds, DevicePairingRequestedEventArgs,
@@ -15,8 +15,8 @@ use windows::Networking::Sockets::{SocketProtectionLevel, StreamSocket};
 use windows::Win32::Devices::Bluetooth::{
     BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindFirstRadio,
     BluetoothFindNextDevice, BluetoothFindNextRadio, BluetoothFindRadioClose,
-    BluetoothSetServiceState, BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
-    BLUETOOTH_FIND_RADIO_PARAMS, BLUETOOTH_SERVICE_ENABLE,
+    BluetoothGetDeviceInfo, BluetoothSetServiceState, BLUETOOTH_DEVICE_INFO,
+    BLUETOOTH_DEVICE_SEARCH_PARAMS, BLUETOOTH_FIND_RADIO_PARAMS, BLUETOOTH_SERVICE_ENABLE,
 };
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
@@ -211,6 +211,21 @@ fn is_known_audio_name(name: &str) -> bool {
         "tws",
     ];
     KEYWORDS.iter().any(|k| n.contains(k))
+}
+
+/// Fast (<1ms) Win32 query for whether a Bluetooth Classic device is paired & connected.
+pub fn query_device_link_state(address: u64) -> (bool, bool) {
+    unsafe {
+        let mut info = BLUETOOTH_DEVICE_INFO {
+            dwSize: std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+            ..Default::default()
+        };
+        info.Address.Anonymous.ullLong = address;
+        if BluetoothGetDeviceInfo(None, &mut info) == 0 {
+            return (info.fAuthenticated.as_bool(), info.fConnected.as_bool());
+        }
+        (false, false)
+    }
 }
 
 /// Pair (if not paired yet) and enable Windows A2DP Audio Sink & HFP services for a device.
@@ -561,19 +576,96 @@ pub fn probe_all_rfcomm_services(address: u64) -> Vec<String> {
     out
 }
 
+/// Probe BLE GATT services exposed by a device (for diagnostics export).
+pub fn probe_ble_gatt_services(address: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(op) = BluetoothLEDevice::FromBluetoothAddressAsync(address) else {
+        return vec!["<BluetoothLEDevice::FromBluetoothAddressAsync failed>".to_string()];
+    };
+    let Ok(le_dev) = wait_op(op, std::time::Duration::from_secs(5)) else {
+        return vec!["<BluetoothLEDevice not reachable at Classic addr>".to_string()];
+    };
+    let Ok(svc_op) = le_dev.GetGattServicesWithCacheModeAsync(BluetoothCacheMode::Uncached) else {
+        return vec!["<GetGattServices failed>".to_string()];
+    };
+    let Ok(result) = wait_op(svc_op, std::time::Duration::from_secs(6)) else {
+        return vec!["<GetGattServices timeout/error>".to_string()];
+    };
+    let status = result.Status().map(|s| s.0).unwrap_or(-1);
+    let Ok(services) = result.Services() else {
+        return vec![format!("<GetGattServices status={status}, no services>")];
+    };
+    let count = services.Size().unwrap_or(0);
+    for i in 0..count {
+        if let Ok(svc) = services.GetAt(i) {
+            let uuid = svc
+                .Uuid()
+                .map(|g| format!("{g:?}"))
+                .unwrap_or_else(|_| "?".to_string());
+            let mut chars_desc = String::new();
+            if let Ok(ch_op) = svc.GetCharacteristicsWithCacheModeAsync(BluetoothCacheMode::Uncached) {
+                if let Ok(ch_res) = wait_op(ch_op, std::time::Duration::from_secs(3)) {
+                    if let Ok(chars) = ch_res.Characteristics() {
+                        let c_count = chars.Size().unwrap_or(0);
+                        let mut c_uuids = Vec::new();
+                        for j in 0..c_count {
+                            if let Ok(ch) = chars.GetAt(j) {
+                                if let Ok(cu) = ch.Uuid() {
+                                    let props = ch
+                                        .CharacteristicProperties()
+                                        .map(|p| p.0)
+                                        .unwrap_or(0);
+                                    c_uuids.push(format!("{cu:?}(0x{props:X})"));
+                                }
+                            }
+                        }
+                        if !c_uuids.is_empty() {
+                            chars_desc = format!(" chars=[{}]", c_uuids.join(", "));
+                        }
+                    }
+                }
+            }
+            out.push(format!("gatt_uuid={uuid}{chars_desc}"));
+        }
+    }
+    if out.is_empty() {
+        out.push(format!("<no BLE GATT services reported (status={status})>"));
+    }
+    out
+}
+
 /// Open an RFCOMM StreamSocket to the Xiaomi control service, trying multiple
-/// known UUIDs (`0xFD2D`, standard SPP `0x1101`, `0xAF00`) with brief retry on WSAEADDRINUSE.
+/// known UUIDs (`0xFD2D`, standard SPP `0x1101`, `0xAF00`) with brief retry on
+/// transient takeover errors (`WSAEADDRINUSE` / `WSAEHOSTDOWN`).
 pub fn connect_rfcomm(address: u64) -> Result<StreamSocket> {
     const ADDR_IN_USE: i32 = 0x8007_2740u32 as i32;
+    const HOST_DOWN: i32 = 0x8007_2750u32 as i32;
     let mut attempt = 0;
     loop {
         match connect_rfcomm_once(address) {
             Ok(s) => return Ok(s),
-            Err(e) if e.code().0 == ADDR_IN_USE && attempt < 6 => {
+            Err(e)
+                if (e.code().0 == ADDR_IN_USE || e.code().0 == HOST_DOWN) && attempt < 2 =>
+            {
                 attempt += 1;
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                logger::log(
+                    "rfcomm",
+                    format!(
+                        "Transient RFCOMM error ({:08X}) on {address:012X}; retrying #{attempt} in 800ms",
+                        e.code().0 as u32
+                    ),
+                );
+                std::thread::sleep(std::time::Duration::from_millis(800));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                if e.code().0 == HOST_DOWN || e.code().0 == ADDR_IN_USE {
+                    return Err(Error::new(
+                        e.code(),
+                        "控制通道正被另一台设备（如手机）占用；蓝牙音频仍可正常使用，如需在本软件管理请先断开手机连接 (Control channel occupied by another device)",
+                    ));
+                }
+                return Err(e);
+            }
         }
     }
 }
@@ -585,41 +677,56 @@ fn connect_rfcomm_once(address: u64) -> Result<StreamSocket> {
         DEFAULT_TIMEOUT,
     )?;
 
-    let find_best_service = |cache_mode: BluetoothCacheMode| -> Option<(&'static str, RfcommDeviceService)> {
-        let svc_op = device.GetRfcommServicesWithCacheModeAsync(cache_mode).ok()?;
-        let result = wait_op(svc_op, DEFAULT_TIMEOUT).ok()?;
-        let services = result.Services().ok()?;
-        let count = services.Size().unwrap_or(0);
-        let mut best: Option<(usize, &'static str, RfcommDeviceService)> = None;
-        for i in 0..count {
-            let Ok(svc) = services.GetAt(i) else { continue };
-            let Ok(svc_id) = svc.ServiceId() else { continue };
-            let Ok(uuid) = svc_id.Uuid() else { continue };
-            if let Some((prio, (label, _))) = XIAOMI_CTRL_UUIDS
-                .iter()
-                .enumerate()
-                .find(|(_, (_, g))| *g == uuid)
-            {
-                if best.as_ref().map_or(true, |(bp, _, _)| prio < *bp) {
-                    best = Some((prio, *label, svc));
+    let collect_candidates =
+        |cache_mode: BluetoothCacheMode| -> Vec<(&'static str, RfcommDeviceService)> {
+            let Some(svc_op) = device.GetRfcommServicesWithCacheModeAsync(cache_mode).ok() else {
+                return Vec::new();
+            };
+            let Some(result) = wait_op(svc_op, std::time::Duration::from_secs(5)).ok() else {
+                return Vec::new();
+            };
+            let Some(services) = result.Services().ok() else {
+                return Vec::new();
+            };
+            let count = services.Size().unwrap_or(0);
+            let mut list: Vec<(usize, &'static str, RfcommDeviceService)> = Vec::new();
+            for i in 0..count {
+                let Ok(svc) = services.GetAt(i) else { continue };
+                let Ok(svc_id) = svc.ServiceId() else { continue };
+                let Ok(uuid) = svc_id.Uuid() else { continue };
+                if let Some((prio, (label, _))) = XIAOMI_CTRL_UUIDS
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, g))| *g == uuid)
+                {
+                    list.push((prio, *label, svc));
                 }
             }
+            list.sort_by_key(|(prio, _, _)| *prio);
+            // If the primary Xiaomi control UUID (`xiaomi-fd2d`) is present, never fall back
+            // to generic `spp-1101` (which does not speak Xiaomi auth on fd2d devices and
+            // only adds extra timeouts / clogs the RFCOMM multiplexer).
+            if list.iter().any(|(_, label, _)| *label == "xiaomi-fd2d") {
+                list.retain(|(_, label, _)| *label == "xiaomi-fd2d");
+            }
+            list.into_iter().map(|(_, label, svc)| (label, svc)).collect()
+        };
+
+    // Prefer Cached first (instant, no over-the-air SDP stall while A2DP is settling).
+    // Only query Uncached if Cached returned no matching service at all.
+    let (cache_mode, candidates) = {
+        let cached = collect_candidates(BluetoothCacheMode::Cached);
+        if !cached.is_empty() {
+            (BluetoothCacheMode::Cached, cached)
+        } else {
+            (
+                BluetoothCacheMode::Uncached,
+                collect_candidates(BluetoothCacheMode::Uncached),
+            )
         }
-        best.map(|(_, label, svc)| {
-            logger::log(
-                "rfcomm",
-                format!("Matched service {label} (cache={cache_mode:?}) on {address:012X}"),
-            );
-            (label, svc)
-        })
     };
 
-    // Prefer Cached first (instant, avoids missing xiaomi-fd2d while ACL/A2DP is still settling
-    // and accidentally falling back to non-auth spp-1101); fall back to Uncached if needed.
-    let chosen = find_best_service(BluetoothCacheMode::Cached)
-        .or_else(|| find_best_service(BluetoothCacheMode::Uncached));
-
-    let Some((label, service)) = chosen else {
+    if candidates.is_empty() {
         let all = probe_all_rfcomm_services(address);
         logger::log(
             "rfcomm",
@@ -632,16 +739,51 @@ fn connect_rfcomm_once(address: u64) -> Result<StreamSocket> {
             HRESULT(-1),
             "Xiaomi RFCOMM control service not found on device (export diagnostics log to inspect UUIDs)",
         ));
-    };
+    }
 
-    let socket = StreamSocket::new()?;
-    let host = service.ConnectionHostName()?;
-    let name = service.ConnectionServiceName()?;
-    logger::log("rfcomm", format!("Opening socket via {label} ch={name}"));
-    wait_action(
-        socket.ConnectWithProtectionLevelAsync(&host, &name, SocketProtectionLevel::PlainSocket)?,
-        DEFAULT_TIMEOUT,
-    )?;
-    logger::log("rfcomm", format!("Socket opened on {address:012X}"));
-    Ok(socket)
+    let mut last_err: Option<Error> = None;
+    for (label, service) in candidates {
+        let Ok(socket) = StreamSocket::new() else {
+            continue;
+        };
+        let (Ok(host), Ok(name)) = (service.ConnectionHostName(), service.ConnectionServiceName()) else {
+            let _ = socket.Close();
+            continue;
+        };
+        let timeout = if label == "xiaomi-fd2d" {
+            std::time::Duration::from_secs(4)
+        } else {
+            std::time::Duration::from_secs(3)
+        };
+        logger::log(
+            "rfcomm",
+            format!("Opening socket via {label} (cache={cache_mode:?}) ch={name}"),
+        );
+        match wait_action(
+            socket.ConnectWithProtectionLevelAsync(
+                &host,
+                &name,
+                SocketProtectionLevel::PlainSocket,
+            )?,
+            timeout,
+        ) {
+            Ok(()) => {
+                logger::log(
+                    "rfcomm",
+                    format!("Socket opened on {address:012X} via {label}"),
+                );
+                return Ok(socket);
+            }
+            Err(e) => {
+                let _ = socket.Close();
+                logger::log(
+                    "rfcomm",
+                    format!("Connect failed via {label} (cache={cache_mode:?}): {e}"),
+                );
+                last_err = Some(e);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| Error::new(HRESULT(-1), "RFCOMM connect failed")))
 }

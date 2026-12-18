@@ -363,9 +363,9 @@ fn scan_buds(
 }
 
 #[tauri::command]
-fn connect_buds(
+async fn connect_buds(
     app: AppHandle,
-    state: State<AppState>,
+    state: State<'_, AppState>,
     address: u64,
     name: String,
     is_xiaomi: Option<bool>,
@@ -383,17 +383,40 @@ fn connect_buds(
         *manual = None;
     }
 
-    // Attempt in-app pairing & A2DP audio activation if needed.
-    if let Err(e) = bt::discovery::pair_and_connect_audio(address) {
-        logger::log("connect", format!("pair_and_connect_audio note: {e}"));
-    }
+    // Fast path: check paired & connected state via Win32 (<1ms).
+    // For already-paired buds (e.g. taking over from phone), trigger KSPROPERTY_ONESHOT_RECONNECT
+    // immediately and wait for Windows BT link to come up before opening RFCOMM, matching
+    // Windows Settings -> Bluetooth -> Connect speed without RFCOMM collision.
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let (paired, mut bt_connected) = bt::discovery::query_device_link_state(address);
+        if !paired {
+            if let Err(e) = bt::discovery::pair_and_connect_audio(address) {
+                logger::log("connect", format!("pair_and_connect_audio note: {e}"));
+            }
+            bt_connected = bt::discovery::query_device_link_state(address).1;
+        }
+        if !bt_connected {
+            if let Err(e) = bt::discovery::reconnect_bluetooth_audio(address) {
+                logger::log("audio", format!("reconnect_bluetooth_audio note: {e}"));
+            }
+            for _ in 0..34 {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                if bt::discovery::query_device_link_state(address).1 {
+                    // Brief settle time so A2DP finishes negotiating and RFCOMM is ready right after takeover.
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    logger::log(
+                        "connect",
+                        format!("Windows BT link active for {address:012X}; proceeding to RFCOMM"),
+                    );
+                    break;
+                }
+            }
+        }
+    })
+    .await;
 
     let xiaomi = is_xiaomi.unwrap_or_else(|| bt::discovery::is_xiaomi_name(&name));
     if !xiaomi {
-        // Actively trigger Windows A2DP/HFP audio reconnection immediately.
-        if let Err(e) = bt::discovery::reconnect_bluetooth_audio(address) {
-            logger::log("audio", format!("reconnect_bluetooth_audio note: {e}"));
-        }
         // Generic Bluetooth audio device: audio profile activated, update APO scope if auto.
         if let Ok(mut dev) = state.connected_device_name.lock() {
             *dev = Some(name.clone());
@@ -406,14 +429,6 @@ fn connect_buds(
         logger::log("connect", format!("Generic audio device connected: {name}"));
         return Ok(());
     }
-
-    // Actively trigger Windows A2DP/HFP audio reconnection in parallel with RFCOMM
-    // so Windows activates the audio output immediately instead of waiting 3-5s.
-    std::thread::spawn(move || {
-        if let Err(e) = bt::discovery::reconnect_bluetooth_audio(address) {
-            logger::log("audio", format!("reconnect_bluetooth_audio note: {e}"));
-        }
-    });
 
     match connect_internal(&app, address, name) {
         Ok(true) => Ok(()),
@@ -464,6 +479,12 @@ fn export_diagnostics(state: State<AppState>) -> Result<String, String> {
                     let svcs = bt::discovery::probe_all_rfcomm_services(d.address);
                     for s in svcs {
                         lines.push(format!("    RFCOMM: {s}"));
+                    }
+                    if d.is_xiaomi && d.connected {
+                        let gatt = bt::discovery::probe_ble_gatt_services(d.address);
+                        for g in gatt {
+                            lines.push(format!("    BLE_GATT: {g}"));
+                        }
                     }
                 }
             }
